@@ -1,0 +1,5 @@
+#!/bin/sh
+# /usr/local/sbin/tor - run the bundled Tor with its own libc and libraries, so
+# it does not depend on anything in Tiny Core's userland.
+B=${TORB:-/opt/torb}
+exec "$B/ld.so" --inhibit-cache --library-path "$B/lib" "$B/bin/tor" "$@"

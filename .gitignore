@@ -1,0 +1,20 @@
+# Built or fetched locally - never commit these.
+/qvif
+/nftb/
+/torb/
+/ov2.gz
+/initramfs.gz
+/rootfs64.gz
+/tor.tar
+*.tar
+*.key
+*.pem
+/ov2.cpio
+/ov-hdr.cpio
+*.tar.gz
+*.tgz
+torrc.local
+*.b64
+*.patch
+*.orig
+*.rej

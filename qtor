@@ -1,0 +1,337 @@
+#!/bin/sh
+# qtor - Tor gateway control (fail-closed).
+#
+#   qtor               same as: qtor status
+#   qtor status        tor state, clock, downstream qubes, firewall
+#   qtor log [N]       last N lines (default 20) of Tor's log
+#   qtor restart       restart Tor (the firewall stays up meanwhile)
+#   qtor closed        (init) load the firewall; nothing but Tor can leave
+#   qtor boot          (init) read config, start Tor, wait for it to bootstrap
+#   qtor ruleset       print the nft ruleset (for checking)
+#   qtor torrc         print the torrc Tor is started with
+#
+# Downstream qubes: all their TCP is redirected into Tor's TransPort, their DNS
+# goes to Tor's DNSPort, and EVERYTHING else (UDP, ICMP, IPv6) is dropped.
+# Only Tor's own user may send TCP out of the uplink, nothing is ever forwarded.
+#
+# Order matters: the firewall is loaded BEFORE Tor exists, and it does not
+# change when Tor starts, stops or crashes. While Tor is not up, downstream
+# connections are simply refused. Nothing in here can open the firewall.
+#
+# Optional extra config (e.g. bridges) lives in a tar on the private volume
+# (xvdb), made by mktor.sh; it is read into RAM at boot. Nothing is written to
+# disk here, Tor's state lives in RAM too, so every boot is a fresh bootstrap.
+# That tar is checked before anything in it is used: it must hold exactly
+# tor/torrc.local, and every line of that file must pass torrc-check.awk (a short
+# allow-list: bridges and node selection). A config that fails is REFUSED and Tor
+# is not started - it is never quietly replaced by the defaults, because the
+# defaults (a direct connection to the Tor network) may be what the config was
+# there to avoid. No tor/ in the archive (or no archive at all) means defaults.
+export PATH=${QTOR_PATH:-/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin}
+umask 022   # init may run us with a stricter umask; Tor (as the tor user) must reach its files
+
+ROOT=${QTOR_ROOT:-/run/qtor}      # private-volume tar is extracted here
+TORDIR=${QTOR_TORDIR:-/run/tor}   # torrc, log, pid, DataDirectory
+STATE=${QTOR_STATE:-/run}
+DEV=${QTOR_DEV:-/dev/xvdb}
+CHECK=${QTOR_CHECK:-/usr/local/lib/qtor/torrc-check.awk}   # the torrc.local allow-list (shared with mktor.sh)
+PASSWD=${QTOR_PASSWD:-/etc/passwd}
+GROUP=${QTOR_GROUP:-/etc/group}
+TUSER=tor
+TUID=${QTOR_UID:-9001}
+TABLE=qtor
+UPLINK=eth0
+VDNS1=10.139.1.1
+VDNS2=10.139.1.2
+P_TRANS=9040
+P_SOCKS=9050
+P_SOCKS_ISO=9049
+P_DNS=5353
+BOOT_WAIT=${QTOR_BOOT_WAIT:-300}  # seconds to wait for bootstrap before reporting
+RESTART_DELAY=${QTOR_RESTART_DELAY:-5}
+
+log() { echo "qtor: $*"; }
+
+my_ip() { cat "$STATE/qvgw" 2>/dev/null; }
+
+isv4() {
+	printf "%s\n" "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^(0|[1-9][0-9]*)$/) exit 1
+				if ($i + 0 > 255) exit 1
+			}
+			exit 0
+		}
+	'
+}
+
+ruleset() {
+	QIP=$(my_ip)
+	isv4 "$QIP" || { log "no valid gateway address in $STATE/qvgw (kernel option qip= missing?)" >&2; return 1; }
+	cat <<EOF
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+	# (downstream vif . client address) pairs, maintained by qvif-up/qvif-down.
+	# Doubles as anti-spoofing: a qube can only send from its own address.
+	set allowed {
+		type ifname . ipv4_addr
+	}
+	chain input {
+		type filter hook input priority -10; policy drop;
+		iifname "lo" accept
+		ct state invalid drop
+		# replies to Tor's own uplink connections (never from a downstream vif)
+		iifname != "vif*" ct state established,related accept
+		# A downstream qube's packets are accepted only from an allowed (vif . address)
+		# pair, even for a flow that is already established: a qube that is removed
+		# from the set (qvif-down) stops being served at once, and nobody can pick up
+		# another qube's old connection by reusing its address.
+		meta iifname . ip saddr @allowed ct state established,related accept
+		# downstream qubes may reach Tor's listeners, nothing else here
+		meta iifname . ip saddr @allowed ip daddr $QIP tcp dport { $P_TRANS, $P_SOCKS, $P_SOCKS_ISO } accept
+		meta iifname . ip saddr @allowed ip daddr $QIP udp dport $P_DNS accept
+		meta iifname . ip saddr @allowed ip daddr $QIP icmp type echo-request accept
+	}
+	chain output {
+		type filter hook output priority -10; policy drop;
+		oifname "lo" accept
+		oifname "vif*" accept
+		# the only thing that may leave the uplink: Tor's own TCP
+		oifname "$UPLINK" meta skuid $TUID meta l4proto tcp accept
+	}
+	chain forward {
+		# nothing is ever routed through this qube
+		type filter hook forward priority -10; policy drop;
+	}
+	chain to_tor {
+		type nat hook prerouting priority -100; policy accept;
+		# traffic for this qube itself (SOCKS ports): no NAT
+		iifname "vif*" ip daddr $QIP accept
+		# Qubes' virtual DNS servers -> Tor's DNSPort (UDP only)
+		iifname "vif*" ip daddr { $VDNS1, $VDNS2 } udp dport 53 dnat ip to $QIP:$P_DNS
+		iifname "vif*" ip daddr { $VDNS1, $VDNS2 } drop
+		# all other TCP -> Tor's TransPort; the rest never matches an accept
+		iifname "vif*" meta l4proto tcp redirect to :$P_TRANS
+	}
+}
+EOF
+}
+
+load_ruleset() {
+	mkdir -p "$STATE"
+	(
+		command -v flock > /dev/null 2>&1 && flock 9
+		(umask 077; ruleset > "$STATE/qtor.nft") || exit 1
+		nft -f "$STATE/qtor.nft" || { log "nft failed to load $STATE/qtor.nft"; exit 1; }
+	) 9> "$STATE/qtor.lock"
+}
+
+fw_loaded() { nft list table inet "$TABLE" > /dev/null 2>&1; }
+
+ensure_user() {
+	grep -q "^$TUSER:" "$PASSWD" 2>/dev/null ||
+		echo "$TUSER:x:$TUID:$TUID:tor:$TORDIR:/bin/false" >> "$PASSWD"
+	grep -q "^$TUSER:" "$GROUP" 2>/dev/null ||
+		echo "$TUSER:x:$TUID:" >> "$GROUP"
+}
+
+# Reads the optional config archive from the private volume into $ROOT.
+# Returns 0 for "use what is in $ROOT" (extra config, or none at all) and 1 for
+# "a config was supplied but it is not acceptable: do not start Tor".
+load_config() {
+	rm -rf "$ROOT"
+	mkdir -p "$ROOT"
+	chmod 700 "$ROOT"
+	if [ ! -b "$DEV" ] && [ ! -f "$DEV" ]; then
+		log "no private volume ($DEV): defaults only"
+		return 0
+	fi
+	# One bounded copy in RAM: what is checked is exactly what is extracted, and a
+	# volume full of something else cannot make us read all of it.
+	head -c 1048576 "$DEV" > "$ROOT/vol.tar" 2> /dev/null
+	list=$(tar tvf "$ROOT/vol.tar" 2> /dev/null)
+	if ! printf '%s\n' "$list" | grep -Eq ' tor(/|$)'; then
+		# empty volume, another gateway's data (e.g. a cloned WireGuard qube): not ours
+		log "no extra config on the private volume (defaults only)"
+		rm -rf "$ROOT"
+		mkdir -p "$ROOT"
+		chmod 700 "$ROOT"
+		return 0
+	fi
+	if ! valid_tar "$ROOT/vol.tar"; then
+		log "REFUSING the config archive on $DEV: it must hold exactly tor/torrc.local (regular file, at most 64 KiB), nothing else"
+		rm -rf "$ROOT"
+		return 1
+	fi
+	mkdir "$ROOT/x"
+	tar xf "$ROOT/vol.tar" -C "$ROOT/x" 2> /dev/null
+	rm -f "$ROOT/vol.tar"
+	if [ ! -f "$ROOT/x/tor/torrc.local" ] || [ -L "$ROOT/x/tor/torrc.local" ]; then
+		log "REFUSING the config archive on $DEV: tor/torrc.local did not come out as a regular file"
+		rm -rf "$ROOT"
+		return 1
+	fi
+	mkdir "$ROOT/tor"
+	tr -d '\r' < "$ROOT/x/tor/torrc.local" > "$ROOT/tor/torrc.local"
+	rm -rf "$ROOT/x"
+	chmod 700 "$ROOT/tor"
+	chmod 600 "$ROOT/tor/torrc.local"
+	if ! bad=$(valid_torrc "$ROOT/tor/torrc.local"); then
+		log "REFUSING tor/torrc.local from the private volume:"
+		printf '%s\n' "$bad" | while read -r l; do log "  $l"; done
+		rm -rf "$ROOT"
+		return 1
+	fi
+	log "extra config loaded from the private volume"
+	return 0
+}
+
+# The archive must be exactly what mktor.sh makes: tor/ and tor/torrc.local.
+# 'exit' in a main rule still runs END, so END must not undo a rejection.
+valid_tar() {
+	tar tvf "$1" 2> /dev/null | awk '
+		NF != 6 { bad = 1; exit }
+		++n > 8 { bad = 1; exit }
+		$1 ~ /^d/ && ($6 == "tor" || $6 == "tor/") { next }
+		$1 ~ /^-/ && $3 + 0 <= 65536 && $6 == "tor/torrc.local" { f = 1; next }
+		{ bad = 1; exit }
+		END { exit ((f && !bad) ? 0 : 1) }
+	'
+}
+
+# Prints the problems and fails if the allow-list does not accept the file.
+# Not being able to run the check counts as failing it.
+valid_torrc() {
+	[ -f "$CHECK" ] || { echo "the checker $CHECK is missing"; return 1; }
+	out=$(awk -f "$CHECK" "$1" 2>&1) || { [ -n "$out" ] && echo "$out" || echo "the checker failed"; return 1; }
+	return 0
+}
+
+torrc() {
+	QIP=$(my_ip)
+	GEO=
+	[ -f "${QTOR_GEOIP:-/opt/torb/share/geoip}" ] && GEO="GeoIPFile ${QTOR_GEOIP:-/opt/torb/share/geoip}"
+	[ -f "${QTOR_GEOIP6:-/opt/torb/share/geoip6}" ] && GEO="$GEO
+GeoIPv6File ${QTOR_GEOIP6:-/opt/torb/share/geoip6}"
+	cat <<EOF
+# generated by qtor at boot - do not edit; put your own lines in tor/torrc.local
+User $TUSER
+DataDirectory $TORDIR/data
+PidFile $TORDIR/tor.pid
+Log notice file $TORDIR/notice.log
+SafeLogging 1
+ClientOnly 1
+AvoidDiskWrites 1
+$GEO
+
+# listeners: only on the qube's own address; the firewall limits who may connect
+SocksPort $QIP:$P_SOCKS IsolateClientAddr IsolateSOCKSAuth
+SocksPort $QIP:$P_SOCKS_ISO IsolateClientAddr IsolateSOCKSAuth IsolateDestPort IsolateDestAddr
+TransPort $QIP:$P_TRANS IsolateClientAddr
+DNSPort $QIP:$P_DNS IsolateClientAddr
+AutomapHostsOnResolve 1
+VirtualAddrNetworkIPv4 172.16.0.0/12
+EOF
+	if [ -f "$ROOT/tor/torrc.local" ]; then
+		echo
+		echo "# --- tor/torrc.local from the private volume ---"
+		tr -d '\r' < "$ROOT/tor/torrc.local"
+	fi
+}
+
+tor_pid() {
+	p=$(cat "$TORDIR/tor.pid" 2> /dev/null)
+	[ -n "$p" ] && kill -0 "$p" 2> /dev/null && echo "$p"
+}
+
+bootstrap_line() { grep 'Bootstrapped' "$TORDIR/notice.log" 2> /dev/null | tail -n 1 | sed 's/^.*\] //'; }
+
+# Runs Tor; if it ever exits, start it again. The firewall does not care.
+supervise() {
+	while :; do
+		tor -f "$TORDIR/torrc" --defaults-torrc /dev/null >> "$TORDIR/stdout" 2>&1
+		echo "qtor: tor exited (status $?), restarting in ${RESTART_DELAY}s" >> "$TORDIR/stdout"
+		sleep "$RESTART_DELAY"
+	done
+}
+
+boot() {
+	fw_loaded || { log "firewall is not loaded: refusing to start Tor"; return 1; }
+	mkdir -p "$TORDIR"
+	ensure_user
+	load_config || { log "Tor is NOT started. Fix the config (mktor.sh checks it too) or import an empty volume."; return 1; }
+	rm -rf "$TORDIR/data"
+	mkdir -p "$TORDIR/data"
+	torrc > "$TORDIR/torrc" || return 1
+	: > "$TORDIR/notice.log"
+	# Tor drops to the tor user, so that user must be able to get into $TORDIR and own
+	# the data directory. Numbers, not names: no lookup that could fail.
+	chown "$TUID:$TUID" "$TORDIR" "$TORDIR/data" "$TORDIR/notice.log" 2> /dev/null
+	chmod 755 "$TORDIR"
+	chmod 700 "$TORDIR/data"
+	own=$(ls -ldn "$TORDIR/data" 2> /dev/null | awk '{print $3}')
+	[ "$own" = "$TUID" ] || log "WARNING: $TORDIR/data belongs to uid ${own:-?}, not $TUID: Tor will not start"
+
+	y=$(date +%Y)
+	[ "$y" -ge 2025 ] 2> /dev/null || log "WARNING: the clock says $y; Tor will not bootstrap with a wrong clock"
+
+	supervise &
+	echo $! > "$TORDIR/supervisor.pid"
+	log "tor starting (fresh bootstrap, takes a minute or two)"
+	i=0
+	while [ "$i" -lt "$BOOT_WAIT" ]; do
+		sleep 2
+		i=$((i + 2))
+		if grep -q 'Bootstrapped 100%' "$TORDIR/notice.log" 2> /dev/null; then
+			log "tor is up - downstream qubes can now use the network"
+			return 0
+		fi
+	done
+	log "NOT bootstrapped after ${BOOT_WAIT}s (last: $(bootstrap_line)). Downstream qubes have no network. Try: qtor log"
+	return 1
+}
+
+status() {
+	p=$(tor_pid)
+	if [ -n "$p" ]; then
+		echo "tor     : running (pid $p) - $(bootstrap_line)"
+	else
+		echo "tor     : NOT running  (see: qtor log)"
+	fi
+	echo "clock   : $(date)"
+	echo "listen  : $(my_ip)  trans $P_TRANS  socks $P_SOCKS/$P_SOCKS_ISO  dns $P_DNS"
+	v=$(nft list set inet "$TABLE" allowed 2> /dev/null | tr -d '\n\t' | sed -n 's/.*elements = {\(.*\)}.*/\1/p')
+	echo "vifs    : ${v:-none}"
+	if fw_loaded; then echo "firewall: loaded"; else echo "firewall: NOT LOADED"; fi
+}
+
+case ${1:-status} in
+status) status ;;
+log)
+	f=$TORDIR/notice.log
+	[ -s "$f" ] || f=$TORDIR/stdout   # Tor's own startup errors go there
+	case ${2:-20} in *[!0-9]* | '') log "usage: qtor log [N]"; exit 2 ;; esac
+	tail -n "${2:-20}" "$f" 2> /dev/null
+	;;
+restart)
+	p=$(tor_pid)
+	[ -n "$p" ] || { log "tor is not running (the supervisor will start it)"; exit 1; }
+	kill "$p" && log "tor stopped, restarting in a few seconds"
+	;;
+closed)
+	if fw_loaded; then log "firewall already loaded"; exit 0; fi
+	load_ruleset
+	;;
+boot) boot ;;
+ruleset) ruleset ;;
+torrc)
+	torrc
+	;;
+*)
+	sed -n '2,12p' "$0"
+	exit 2
+	;;
+esac

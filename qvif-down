@@ -1,0 +1,37 @@
+#!/bin/sh
+# qvif-down VIF [CLIENT_IP...] - undo qvif-up (errors ignored; the vif is
+# usually already gone when the backend node disappears).
+# The host route goes first, then the allow-set entry, then the interface.
+export PATH=${QTOR_PATH:-/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin}
+STATE=${QTOR_STATE:-/run}
+TABLE="inet qtor"
+
+isv4() {
+	printf "%s\n" "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^(0|[1-9][0-9]*)$/) exit 1
+				if ($i + 0 > 255) exit 1
+			}
+			exit 0
+		}
+	'
+}
+
+vif=$1
+shift
+printf "%s\n" "$vif" | awk '/^vif[0-9]+\.[0-9]+$/ { ok = 1 } END { exit !ok }' || exit 1
+
+(
+	command -v flock >/dev/null 2>&1 && flock 9
+	for a in "$@"; do
+		isv4 "$a" || continue
+		route del -host "$a" dev "$vif" 2>/dev/null
+		nft delete element $TABLE allowed "{ \"$vif\" . $a }" 2>/dev/null
+	done
+) 9>"$STATE/qtor.lock"
+
+ifconfig "$vif" down 2>/dev/null
+echo "qvif-down: $vif"
+exit 0
